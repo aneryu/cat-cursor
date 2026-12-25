@@ -1,55 +1,75 @@
 import AppKit
 import Metal
 import QuartzCore
+import Darwin
 
 private let shaderSource = """
 #include <metal_stdlib>
 using namespace metal;
-struct Prim { float4 a, b, sh, up, info; };
-struct U { float4 view, headC, headF, headL, headU, fur, fur2, eye, pupil, outline, line, inner, acc, p1, p2, p3; };
+struct Prim { float4 a, b, up, info, bCone, bBox, sh, sCone, sBox, lens; };
+struct U { float4 view, headC, headF, headL, headU, fur, fur2, eye, pupil, outline, line, inner, acc, p1, p2, p3, bbox; };
 struct V { float4 pos [[position]]; };
-vertex V vs(uint i [[vertex_id]]) { float2 p = float2((i << 1) & 2, i & 2); V o; o.pos = float4(p * 2 - 1, 0, 1); return o; }
 
-static float cross2(float2 a, float2 b) { return a.x * b.y - a.y * b.x; }
-// Exact distance to a capsule whose ends have different radii.
-static float cone(float2 p, float2 a, float2 b, float ra, float rb) {
-    float2 ba = b - a; float l2 = dot(ba, ba), dr = ra - rb;
-    if (l2 <= dr * dr + 1e-4) return min(length(p - a) - ra, length(p - b) - rb);
-    float l = sqrt(l2); float2 d = ba / l, q = p - a; float2 w = float2(abs(cross2(d, q)), dot(d, q));
-    float s = dr / l, c = sqrt(1 - s * s), k = dot(w, float2(-s, c));
-    if (k < 0) return length(w) - ra;
-    if (k > c * l) return length(w - float2(0, l)) - rb;
-    return dot(w, float2(c, s)) - ra;
+// Tight 4-vertex quad covering ONLY the character's 2D bounding box so empty tiles never run fragment threads.
+vertex V vs(uint i [[vertex_id]], constant U &u [[buffer(0)]]) {
+    float2 uv = float2((i & 1) ? u.bbox.z : u.bbox.x, (i & 2) ? u.bbox.w : u.bbox.y);
+    float2 px = uv * u.view.x;
+    float2 ndc = clamp(float2(px.x / max(u.p3.w, 1.0) * 2.0 - 1.0, px.y / max(u.view.y, 1.0) * 2.0 - 1.0), -1.0, 1.0);
+    V o; o.pos = float4(ndc, 0.0, 1.0); return o;
 }
-static float smin(float a, float b, float k) { if (k < .01) return min(a, b); float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * k * .25; }
-static float cover(float d, float aa) { return clamp(.5 - d / aa, 0.0, 1.0); }
-static float hash(float2 p) { return fract(sin(dot(p, float2(41.3, 289.1))) * 43758.5); }
 
-static float4 shade(float2 at, constant U &u, constant Prim *pr) {
+// Zero-sqrt, zero-division variable-radius capsule SDF using CPU-precomputed cone constants.
+static inline float coneFast(float2 p, float2 a, float2 b, float ra, float rb, float4 sc, float len, float cl) {
+    if (len < 0.0) return min(length(p - a) - ra, length(p - b) - rb);
+    float2 q = p - a;
+    float2 w = float2(abs(sc.x * q.y - sc.y * q.x), dot(sc.xy, q));
+    float k = w.y * sc.w - w.x * sc.z;
+    if (k < 0.0) return length(w) - ra;
+    if (k > cl) return length(w - float2(0.0, len)) - rb;
+    return w.x * sc.w + w.y * sc.z - ra;
+}
+static inline float smin(float a, float b, float k) { if (k < .01) return min(a, b); float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * k * .25; }
+static inline float cover(float d, float aa) { return clamp(.5 - d / aa, 0.0, 1.0); }
+static inline float hash(float2 p) { return fract(sin(dot(p, float2(41.3, 289.1))) * 43758.5); }
+
+static half4 shade(float2 at, constant U &u, constant Prim *pr) {
     float s = u.view.x, aa = 1.3 / s;
     float2 p = float2(at.x, u.view.y - at.y) / s;
     int n = int(u.view.z);
+    float ow = u.p1.y;
+    bool hasShadow = u.p3.x > 0.001;
+    float2 ps = float2(p.x, p.y * 2.1);
     float D = 1e3, best = -1e4, nearest = 1e3, S = 1e3, dh = 1e3, headZ = -1e4, dl = 1e3, legZ = -1e4;
     float dEar = 1e3, dEar2 = 1e3, contact = 1e3; int win = 0, near = 0; float wt = 0, nt = 0; float3 nrm = float3(0, 0, 1);
     for (int i = 0; i < n; i++) {
         constant Prim &q = pr[i];
-        float d = cone(p, q.a.xy, q.b.xy, q.a.w, q.b.w);
-        D = smin(D, d, q.up.w);
-        float2 ba = q.b.xy - q.a.xy; float t = clamp(dot(p - q.a.xy, ba) / max(dot(ba, ba), 1e-3), 0.0, 1.0);
-        float r = mix(q.a.w, q.b.w, t), z = mix(q.a.z, q.b.z, t);
         int part = int(q.info.x);
-        if (d < nearest) { nearest = d; near = i; nt = t; }
-        if (d < 0) {
-            float2 off = p - mix(q.a.xy, q.b.xy, t); float h = sqrt(max(r * r - dot(off, off), 0.0));
-            float zz = z + h;
-            if (zz > best) { best = zz; win = i; wt = t; nrm = float3(off, h) / r; }
+        if (p.x >= q.bBox.x && p.x <= q.bBox.z && p.y >= q.bBox.y && p.y <= q.bBox.w) {
+            float d = coneFast(p, q.a.xy, q.b.xy, q.a.w, q.b.w, q.bCone, q.lens.x, q.lens.y);
+            D = smin(D, d, q.up.w);
+            float t = q.lens.x > 0.0 ? clamp(dot(p - q.a.xy, q.bCone.xy) / q.lens.x, 0.0, 1.0) : 0.0;
+            float r = mix(q.a.w, q.b.w, t), z = mix(q.a.z, q.b.z, t);
+            if (d < nearest) { nearest = d; near = i; nt = t; }
+            if (d < 0.0) {
+                float2 off = p - mix(q.a.xy, q.b.xy, t); float h = sqrt(max(r * r - dot(off, off), 0.0));
+                float zz = z + h;
+                if (zz > best) { best = zz; win = i; wt = t; nrm = float3(off, h) / r; }
+            }
+            if (part == 2) { if (d < dh) { dh = d; headZ = z; } }
+            if ((part == 4 || part == 6) && d > 0.0 && d < dl) { dl = d; legZ = z; }
+            if (part == 8) { if (q.info.w > 0.0) dEar = min(dEar, d); else dEar2 = min(dEar2, d); }
         }
-        if (part == 2) { if (d < dh) { dh = d; headZ = z; } }
-        if ((part == 4 || part == 6) && d > 0 && d < dl) { dl = d; legZ = z; }
-        if (part == 8) { if (q.info.w > 0) dEar = min(dEar, d); else dEar2 = min(dEar2, d); }
-        // The shadow lies on the ground, so it is as squashed as the ground is.
-        float2 gy = float2(1, 2.1); float ds = cone(p * gy, q.sh.xy * gy, q.sh.zw * gy, q.a.w * .85, q.b.w * .85);
-        S = smin(S, ds, 6); if (part == 7) contact = min(contact, ds);
+        if (hasShadow && p.x >= q.sBox.x && p.x <= q.sBox.z && p.y >= q.sBox.y && p.y <= q.sBox.w) {
+            float ds = coneFast(ps, q.sh.xy, q.sh.zw, q.a.w * .85, q.b.w * .85, q.sCone, q.lens.z, q.lens.w);
+            S = smin(S, ds, 6.0);
+            if (part == 7) contact = min(contact, ds);
+        }
+    }
+    // Pure empty or pure shadow pixels skip all fur/pattern/face shading
+    if (D > ow + 4.0) {
+        if (!hasShadow || (S > 9.5 && contact > 8.5)) return half4(0.0h);
+        float shAlpha = u.p3.x * (.85 * smoothstep(9.0, -12.0, S) + .75 * smoothstep(8.0, -5.0, contact));
+        return half4(0.0h, 0.0h, 0.0h, half(shAlpha));
     }
     if (best < -9e3) { win = near; wt = nt; }
     constant Prim &w = pr[win];
@@ -105,15 +125,22 @@ static float4 shade(float2 at, constant U &u, constant Prim *pr) {
         if (u.p3.z == 1 && part == 7) col = u.inner.rgb;                       // fox socks
         if (u.p3.z == 3 && part == 12) col = u.fur2.rgb;                       // bear muzzle
         if (part == 8 && u.p3.z != 4) {                                        // inside of the ear
-            float d = w.info.w > 0 ? dEar : dEar2, low = u.p3.z == 3 ? 1.0 : smoothstep(.12, .5, T);
+            float d = w.info.w > 0.0 ? dEar : dEar2, low = u.p3.z == 3 ? 1.0 : smoothstep(.12, .5, T);
             col = mix(col, u.inner.rgb, cover(d + 2.9, aa * 2) * smoothstep(.15, .4, vF.z) * low);
         }
     } else if (part == 10) col = u.acc.rgb * mix(.86, 1.0, clamp(nrm.y + .7, 0.0, 1.0));
     else if (part == 11) col = float3(.985, .98, .96) * mix(.9, 1.0, clamp(nrm.y + .8, 0.0, 1.0));
     if (part == 11 && u.p2.z < 5 && u.p3.w == 1) col = float3(.95, .75, .25) * mix(.8, 1.05, clamp(nrm.y + .7, 0.0, 1.0));
 
-    // Gently darker towards the ground, which gives light coats some volume
-    col *= mix(float3(.945, .925, .90), float3(1), smoothstep(-3.0, -.6, (p.y - u.headC.y) / u.headC.w));
+    // Gently darker towards the ground on light coats + velvety top rim on dark fur
+    float furLum = dot(col, float3(0.3, 0.59, 0.11));
+    if (part <= 9 && furLum < 0.16) {
+        float rimTop = smoothstep(0.35, 0.92, dot(nrm, normalize(float3(-0.25, 0.72, 0.65))));
+        float rimEdge = smoothstep(0.18, 0.62, 1.0 - max(nrm.z, 0.0));
+        col += float3(0.16, 0.16, 0.18) * (rimTop * 0.62 + rimEdge * 0.18);
+    } else {
+        col *= mix(float3(.945, .925, .90), float3(1), smoothstep(-3.0, -.6, (p.y - u.headC.y) / u.headC.w));
+    }
 
     // Soft crease where the head or a leg overlaps the body
     if (!isHead && part != 8 && part < 10 && headZ > best && dh > 0) col = mix(col, u.line.rgb, cover(abs(dh - .5) - .3, aa) * .85 * smoothstep(.12, .4, vF.z) * smoothstep(-.35, .75, dot(normalize(p - u.headC.xy), normalize(float2(-vF.x, -.45)))));
@@ -121,24 +148,29 @@ static float4 shade(float2 at, constant U &u, constant Prim *pr) {
 
     // Face
     if (isHead && hh > 0 && f > 0) {
-        float es = .245 * u.p2.w, ex = .43;
-        float2 e = float2(abs(l) - ex, uu - .03) / es; float fw = max(aa / u.headC.w / es * 1.1 / max(.3, abs(f)), .02);
+        float es = .245 * u.p2.w, ex = .44;
+        float2 e = float2(abs(l) - ex, uu - .01) / es; float fw = max(aa / u.headC.w / es * 1.1 / max(.3, abs(f)), .02);
         if (abs(l) < 1) {
             int mode = int(u.p1.z); float open = u.p1.w;
             if (mode == 0 && open < .25) mode = 2;
             if (mode == 0) {
-                float2 g = float2(e.x, e.y / mix(.4, 1.0, open)); float r = length(g);
-                col = mix(col, u.eye.rgb, cover(r - 1, fw));
-                col = mix(col, u.pupil.rgb, cover(r - u.p3.y, fw));
-                float gl = u.p3.y > .8 ? .24 : .15;                              // a glint, on the same side in both eyes
-                col = mix(col, float3(1), cover(length(g - float2(-.24, .30)) - gl, fw));
+                float2 g = float2(e.x, e.y / mix(.38, 1.0, open)); float r = length(g);
+                col = mix(col, u.eye.rgb, cover(r - 1.02, fw));
+                if (u.p3.y > 0.05) {
+                    col = mix(col, u.pupil.rgb, cover(r - u.p3.y, fw));
+                    float gl = u.p3.y > .8 ? .24 : .18;
+                    col = mix(col, float3(1.0), cover(length(g - float2(-.24, .32)) - gl, fw));
+                } else {
+                    // Iconic solid glowing yellow eyes (catcursor.space black cat) with subtle bright glint
+                    col = mix(col, float3(1.0, 0.99, 0.92), cover(length(g - float2(-.26, .34)) - .18, fw) * 0.72);
+                }
             } else if (mode == 3) {
                 float r = length(e), a = atan2(e.y, e.x) / 6.28318 * (l > 0 ? 1 : -1);
                 float sp = abs(fract(r * 2.1 - a - u.view.w * 1.5) - .5) * 2;
                 col = mix(col, u.eye.rgb, cover(r - 1.05, fw) * smoothstep(.35, .6, sp));
             } else {
                 float sg = mode == 1 ? 1 : -1; float2 g = float2(e.x, (e.y * sg + .45));
-                float arc = max(abs(length(g) - 1) - .17, -(g.y - .25));
+                float arc = max(abs(length(g) - 1) - .18, -(g.y - .25));
                 float3 ec = dot(abs(u.eye.rgb - u.fur.rgb), float3(1)) > .5 && u.p3.y < .8 ? u.eye.rgb : u.pupil.rgb;
                 if (dot(abs(ec - u.fur.rgb), float3(1)) < .3) ec = u.eye.rgb;
                 col = mix(col, ec, cover(arc, fw));
@@ -169,19 +201,20 @@ static float4 shade(float2 at, constant U &u, constant Prim *pr) {
         col = mix(col, nc, cover((length(g / float2(w2, h2)) - 1) * h2, aa / u.headC.w));
     }
 
-    float inside = cover(D, aa), ow = u.p1.y, rim = cover(D - ow, aa);
+    float inside = cover(D, aa), rim = cover(D - ow, aa);
     float shadow = u.p3.x * (.85 * smoothstep(9.0, -12.0, S) + .75 * smoothstep(8.0, -5.0, contact));
     float halo = .10 * smoothstep(ow + 3.5, ow, D);                             // keeps the white edge readable on white pages
-    float4 c = float4(0, 0, 0, max(shadow, halo));
-    c = c * (1 - rim) + float4(u.outline.rgb, 1) * rim;
-    c = c * (1 - inside) + float4(col, 1) * inside;
+    half4 c = half4(0.0h, 0.0h, 0.0h, half(max(shadow, halo)));
+    half r = half(rim), ins = half(inside);
+    c = c * (1.0h - r) + half4(half3(u.outline.rgb), 1.0h) * r;
+    c = c * (1.0h - ins) + half4(half3(col), 1.0h) * ins;
     return c;
 }
 // Coat markings have hard edges, so pixels where the colour changes are drawn from four samples.
-fragment float4 fs(V in [[stage_in]], constant U &u [[buffer(0)]], constant Prim *pr [[buffer(1)]]) {
-    float4 c = shade(in.pos.xy, u, pr); float3 e = fwidth(c.rgb);
-    if (max(e.x, max(e.y, e.z)) < .06) return c;
-    return (shade(in.pos.xy + float2(-.125, -.375), u, pr) + shade(in.pos.xy + float2(.375, -.125), u, pr) + shade(in.pos.xy + float2(-.375, .125), u, pr) + shade(in.pos.xy + float2(.125, .375), u, pr)) * .25;
+fragment half4 fs(V in [[stage_in]], constant U &u [[buffer(0)]], constant Prim *pr [[buffer(1)]]) {
+    half4 c = shade(in.pos.xy, u, pr); half3 e = fwidth(c.rgb);
+    if (max(e.x, max(e.y, e.z)) < 0.06h) return c;
+    return (shade(in.pos.xy + float2(-.125, -.375), u, pr) + shade(in.pos.xy + float2(.375, -.125), u, pr) + shade(in.pos.xy + float2(-.375, .125), u, pr) + shade(in.pos.xy + float2(.125, .375), u, pr)) * 0.25h;
 }
 """
 
@@ -190,46 +223,76 @@ final class Renderer {
     let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipe: MTLRenderPipelineState
+    private let renderPass: MTLRenderPassDescriptor
+    private var ringBuffers: [MTLBuffer] = []
+    private var ringIndex = 0
+    private let ringCapacity = 64
 
     private init() {
         guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { fatalError("Metal is not available on this Mac") }
         device = d; queue = q
-        do {
-            let lib = try d.makeLibrary(source: shaderSource, options: nil)
-            let pd = MTLRenderPipelineDescriptor()
-            pd.vertexFunction = lib.makeFunction(name: "vs"); pd.fragmentFunction = lib.makeFunction(name: "fs")
-            pd.colorAttachments[0].pixelFormat = .bgra8Unorm
-            pipe = try d.makeRenderPipelineState(descriptor: pd)
-        } catch { fatalError("Shader: \(error)") }
+        pipe = autoreleasepool {
+            do {
+                let lib = try d.makeLibrary(source: shaderSource, options: nil)
+                let pd = MTLRenderPipelineDescriptor()
+                pd.vertexFunction = lib.makeFunction(name: "vs"); pd.fragmentFunction = lib.makeFunction(name: "fs")
+                pd.colorAttachments[0].pixelFormat = .bgra8Unorm
+                return try d.makeRenderPipelineState(descriptor: pd)
+            } catch { fatalError("Shader: \(error)") }
+        }
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].loadAction = .clear
+        rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        rp.colorAttachments[0].storeAction = .store
+        renderPass = rp
+        malloc_zone_pressure_relief(nil, 0)
+        let bytes = MemoryLayout<Prim>.stride * ringCapacity
+        ringBuffers = (0..<2).compactMap { _ in d.makeBuffer(length: bytes, options: .storageModeShared) }
     }
 
     private func encode(_ f: RigFrame, to tex: MTLTexture, scale: Float, offset: V2 = V2()) -> MTLCommandBuffer? {
-        guard let cb = queue.makeCommandBuffer() else { return nil }
-        let rp = MTLRenderPassDescriptor()
-        rp.colorAttachments[0].texture = tex; rp.colorAttachments[0].loadAction = .clear; rp.colorAttachments[0].storeAction = .store
-        guard let e = cb.makeRenderCommandEncoder(descriptor: rp) else { return nil }
-        var u = f.u, prims = f.prims
-        u.view.x = scale; u.view.y = Float(tex.height)
+        guard let cb = queue.makeCommandBufferWithUnretainedReferences() else { return nil }
+        renderPass.colorAttachments[0].texture = tex
+        guard let e = cb.makeRenderCommandEncoder(descriptor: renderPass) else { return nil }
+        renderPass.colorAttachments[0].texture = nil
+        var u = f.u
+        let count = min(f.prims.count, ringCapacity)
+        u.view.x = scale; u.view.y = Float(tex.height); u.view.z = Float(count); u.p3.w = Float(tex.width)
+
+        let buf = ringBuffers[ringIndex]
+        ringIndex = (ringIndex + 1) % ringBuffers.count
+        let dst = buf.contents().bindMemory(to: Prim.self, capacity: ringCapacity)
         if offset != V2() {
-            for i in prims.indices {
-                prims[i].a.x -= offset.x; prims[i].a.y -= offset.y; prims[i].b.x -= offset.x; prims[i].b.y -= offset.y
-                prims[i].sh -= SIMD4(offset.x, offset.y, offset.x, offset.y)
+            let off4 = SIMD4<Float>(offset.x, offset.y, offset.x, offset.y)
+            let shOff = SIMD4<Float>(offset.x, offset.y * 2.1, offset.x, offset.y * 2.1)
+            for i in 0..<count {
+                var p = f.prims[i]
+                p.a.x -= offset.x; p.a.y -= offset.y; p.b.x -= offset.x; p.b.y -= offset.y
+                p.bBox -= off4; p.sh -= shOff; p.sBox -= off4
+                dst[i] = p
             }
             u.headC.x -= offset.x; u.headC.y -= offset.y
+            u.bbox -= off4
+        } else {
+            f.prims.withUnsafeBufferPointer { src in
+                if let base = src.baseAddress { memcpy(dst, base, MemoryLayout<Prim>.stride * count) }
+            }
         }
         e.setRenderPipelineState(pipe)
+        e.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
         e.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
-        let buf = device.makeBuffer(bytes: prims, length: MemoryLayout<Prim>.stride * prims.count, options: .storageModeShared)
         e.setFragmentBuffer(buf, offset: 0, index: 1)
-        e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         e.endEncoding()
         return cb
     }
 
     func draw(_ f: RigFrame, in layer: CAMetalLayer) {
-        guard layer.drawableSize.width > 1, let dr = layer.nextDrawable(),
-              let cb = encode(f, to: dr.texture, scale: Float(layer.drawableSize.width) / canvasW) else { return }
-        cb.present(dr); cb.commit()
+        autoreleasepool {
+            guard layer.drawableSize.width > 1, let dr = layer.nextDrawable(),
+                  let cb = encode(f, to: dr.texture, scale: Float(layer.drawableSize.width) / canvasW) else { return }
+            cb.present(dr); cb.commit()
+        }
     }
 
     /// Still picture. `crop` is in canvas units (origin bottom left).

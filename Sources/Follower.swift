@@ -16,7 +16,10 @@ final class Follower {
     var pos = CGPoint(x: 400, y: 400)
     var size: CGFloat = 1                 // points per rig unit
     var allowSleep = true
+    var dragMode: DragMode = .fade
     private(set) var shrink: CGFloat = 1
+    private(set) var dragBlend: CGFloat = 0
+    private(set) var dragging = false
     private(set) var idle: Double = 0
     private(set) var gap: CGFloat = 0
     private(set) var cue: Act?            // set for the one frame where a move with a sound begins
@@ -24,7 +27,7 @@ final class Follower {
     private var trail: CGPoint?           // dragged behind the pointer like a leash, so the cat faces where it is going
     private var velocity = 0.0
     private var wanted: Float = -2.3
-    private var downAt: CGPoint?, dragging = false, scrollIdle: Double = 9
+    private var downAt: CGPoint?, scrollIdle: Double = 9
     private var reversals: [(at: Double, speed: Double)] = [], dirX: CGFloat = 0, runX: CGFloat = 0, runStart: Double = 0
     private var clock: Double = 0, cooldown: Double = 0, nextStretch = 14.0
 
@@ -35,7 +38,17 @@ final class Follower {
         let wasIdle = idle
         if moved > 0.5 || m.leftClicks + m.rightClicks + m.otherClicks > 0 || m.scroll != 0 { idle = 0 } else { idle += dt }
         if idle < wasIdle { nextStretch = .random(in: 12...17) }
-        shrink += ((m.small ? 0.62 : 1) - shrink) * CGFloat(1 - exp(-12 * dt))
+
+        // Detect drag early so the cat steps back and clears the work area immediately.
+        if m.leftClicks > 0 || (m.left && downAt == nil) { downAt = m.p }
+        if !m.left { downAt = nil; dragging = false }
+        else if let d = downAt, hypot(m.p.x - d.x, m.p.y - d.y) > 4 { dragging = true }
+
+        let dragTarget: CGFloat = dragging ? 1 : 0
+        dragBlend += (dragTarget - dragBlend) * CGFloat(1 - exp(-(dragging ? 18.0 : 10.0) * dt))
+        let dragScale: CGFloat = dragMode == .fade ? (1 - 0.30 * dragBlend) : 1
+        let targetShrink = min(m.small ? 0.62 : 1, dragScale)
+        shrink += (targetShrink - shrink) * CGFloat(1 - exp(-14 * dt))
         let k = size * shrink, act = anim.act
 
         // Shake: several quick left-right reversals. Speed tells petting from shaking.
@@ -55,9 +68,15 @@ final class Follower {
             reversals.removeAll(); cooldown = 3
         }
 
-        // Where to look and stand: paws just behind the pointer.
-        let reach: Float = 33
-        func paw(_ h: Float) -> CGPoint { let g = projectGround(cos(h) * reach, sin(h) * reach); return CGPoint(x: CGFloat(g.x) * k, y: CGFloat(g.y) * k - 1) }
+        // Where to look and stand: paws just behind the pointer (or stepped back while dragging to avoid occlusion).
+        let stepBack: Float = dragMode == .fade ? Float(dragBlend) * 30 : 0
+        let reach: Float = 33 + stepBack
+        func paw(_ h: Float) -> CGPoint {
+            let g = projectGround(cos(h) * reach, sin(h) * reach)
+            // When dragging upward, the cat's head projects above its feet; push feet further down so the head stays below the pointer.
+            let upClear: CGFloat = dragMode == .fade ? CGFloat(max(0, sin(h))) * 40 * k * dragBlend : 0
+            return CGPoint(x: CGFloat(g.x) * k, y: CGFloat(g.y) * k - 1 + upClear)
+        }
         let to = CGPoint(x: m.p.x - pos.x, y: m.p.y - pos.y), dist = hypot(to.x, to.y)
         let tail = trail ?? m.p, pull = CGPoint(x: m.p.x - tail.x, y: m.p.y - tail.y), leash = hypot(pull.x, pull.y), reachLeash = 12 * k
         trail = tail
@@ -93,8 +112,6 @@ final class Follower {
 
         // Pick the move, most urgent first.
         anim.held = m.left || m.right || m.other
-        if m.leftClicks > 0 { downAt = m.p }
-        if !m.left { downAt = nil; dragging = false } else if let d = downAt, hypot(m.p.x - d.x, m.p.y - d.y) > 6 { dragging = true }
         scrollIdle = m.scroll != 0 ? 0 : scrollIdle + dt
         let moving = unit > 26 || err > 9 * k
         if let s = shake {

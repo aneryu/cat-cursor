@@ -22,13 +22,15 @@ final class Sounds {
         guard let n = Self.name(a, animal) else { return }
         queue.async { _ = self.start(n, Float(volume)) }
     }
+    /// Releases decoded audio buffers when sounds are turned off.
+    func unload() { queue.async { self.players.removeAll() } }
     /// For the tests: loads and plays every sound silently, and returns the ones that failed.
     func broken() -> [String] { queue.sync { Self.names.filter { !start($0, 0) } } }
 
     private func start(_ n: String, _ volume: Float) -> Bool {
         if players[n] == nil {
             guard let u = Bundle.main.url(forResource: n, withExtension: "wav", subdirectory: "Sounds") else { return false }
-            players[n] = (0..<(n.hasPrefix("tap") ? 4 : 1)).compactMap { _ in try? AVAudioPlayer(contentsOf: u) }
+            players[n] = (0..<(n.hasPrefix("tap") ? 2 : 1)).compactMap { _ in try? AVAudioPlayer(contentsOf: u) }
         }
         guard let l = players[n], let p = l.first(where: { !$0.isPlaying }) ?? l.first else { return false }
         if p.isPlaying { if l.count == 1, p.currentTime < 0.45 { return true }; p.currentTime = 0 }   // holding a volume key must not stutter

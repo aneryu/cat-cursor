@@ -5,10 +5,11 @@ cd "$(dirname "$0")"
 APP="build/Cat Cursor.app"
 rm -rf build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build/Cat.iconset
+SDK="$(xcrun --show-sdk-path)"
 # One app for Apple Silicon and Intel, macOS 14 and later.
 pids=()
 for arch in arm64 x86_64; do
-  swiftc -O -wmo -target $arch-apple-macos14.0 -o build/CatCursor-$arch Sources/*.swift & pids+=($!)
+  xcrun swiftc -O -wmo -sdk "$SDK" -target $arch-apple-macos14.0 -o build/CatCursor-$arch Sources/*.swift & pids+=($!)
 done
 for p in $pids; do wait $p; done
 lipo -create build/CatCursor-arm64 build/CatCursor-x86_64 -output "$APP/Contents/MacOS/CatCursor"

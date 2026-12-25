@@ -2,6 +2,29 @@ import AppKit
 import Combine
 import ServiceManagement
 
+enum PointerStyle: String, Codable, CaseIterable, Identifiable {
+    case yarn, dot
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .yarn: return "Mini yarn ball"
+        case .dot: return "Simple dot"
+        }
+    }
+}
+
+enum DragMode: String, Codable, CaseIterable, Identifiable {
+    case fade, hide, normal
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .fade: return "Fade & step back"
+        case .hide: return "Hide while dragging"
+        case .normal: return "Stay full size"
+        }
+    }
+}
+
 final class Model: ObservableObject {
     /// Tests set CATCURSOR_DIR and get their own settings, so they never touch the real ones.
     private let d = ProcessInfo.processInfo.environment["CATCURSOR_DIR"] == nil ? UserDefaults.standard : UserDefaults(suiteName: "local.catcursor.test")!
@@ -13,19 +36,27 @@ final class Model: ObservableObject {
     @Published var opacity: Double { didSet { d.set(opacity, forKey: "opacity") } }
     @Published var hidePointer: Bool { didSet { d.set(hidePointer, forKey: "hidePointer") } }
     @Published var showDot: Bool { didSet { d.set(showDot, forKey: "showDot") } }
+    @Published var pointerStyle: PointerStyle { didSet { d.set(pointerStyle.rawValue, forKey: "pointerStyle") } }
+    @Published var replaceAllCursors: Bool { didSet { d.set(replaceAllCursors, forKey: "replaceAllCursors") } }
     @Published var hideTyping: Bool { didSet { d.set(hideTyping, forKey: "hideTyping") } }
+    @Published var dragMode: DragMode { didSet { d.set(dragMode.rawValue, forKey: "dragMode") } }
     @Published var naps: Bool { didSet { d.set(naps, forKey: "naps") } }
-    @Published var sounds: Bool { didSet { d.set(sounds, forKey: "sounds") } }
+    @Published var sounds: Bool { didSet { d.set(sounds, forKey: "sounds"); if !sounds { Sounds.shared.unload() } } }
     @Published var soundVolume: Double { didSet { d.set(soundVolume, forKey: "soundVolume") } }
     @Published var loginError: String?
     var onToggle: ((Bool) -> Void)?, onStyle: (() -> Void)?
     private var saving: DispatchWorkItem?
 
     init() {
-        d.register(defaults: ["selected": "midnight", "enabled": true, "size": 72, "opacity": 1, "hidePointer": true, "showDot": true, "hideTyping": true, "naps": true, "sounds": true, "soundVolume": 0.5])
+        d.register(defaults: ["selected": "midnight", "enabled": true, "size": 72, "opacity": 1, "hidePointer": true, "showDot": true, "pointerStyle": PointerStyle.yarn.rawValue, "replaceAllCursors": true, "hideTyping": true, "dragMode": DragMode.fade.rawValue, "naps": true, "sounds": true, "soundVolume": 0.5])
         selected = d.string(forKey: "selected") ?? "midnight"; enabled = d.bool(forKey: "enabled")
         size = d.double(forKey: "size"); opacity = d.double(forKey: "opacity")
-        hidePointer = d.bool(forKey: "hidePointer"); showDot = d.bool(forKey: "showDot"); hideTyping = d.bool(forKey: "hideTyping"); naps = d.bool(forKey: "naps")
+        hidePointer = d.bool(forKey: "hidePointer"); showDot = d.bool(forKey: "showDot")
+        pointerStyle = PointerStyle(rawValue: d.string(forKey: "pointerStyle") ?? "") ?? .yarn
+        replaceAllCursors = d.bool(forKey: "replaceAllCursors")
+        hideTyping = d.bool(forKey: "hideTyping")
+        dragMode = DragMode(rawValue: d.string(forKey: "dragMode") ?? "") ?? .fade
+        naps = d.bool(forKey: "naps")
         sounds = d.bool(forKey: "sounds"); soundVolume = d.double(forKey: "soundVolume")
         if let x = try? Data(contentsOf: file) {
             if let l = try? JSONDecoder().decode([Style].self, from: x) { custom = l }

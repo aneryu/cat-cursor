@@ -26,21 +26,41 @@ struct StageView: NSViewRepresentable {
     let stage: Stage, model: Model
     final class Host: NSView {
         let cat = CatView(frame: .zero); var link: CADisplayLink?, last: CFTimeInterval = 0, stage: Stage!, model: Model!
+        private var occObserver: NSObjectProtocol?
         override init(frame: NSRect) { super.init(frame: frame); addSubview(cat) }
         required init?(coder: NSCoder) { fatalError() }
+        deinit { if let o = occObserver { NotificationCenter.default.removeObserver(o) } }
         override func layout() { super.layout(); cat.frame = bounds }
         override func viewDidMoveToWindow() {
             link?.invalidate(); link = nil
-            if window != nil { link = displayLink(target: self, selector: #selector(tick(_:))); link?.add(to: .main, forMode: .common) }
+            if let o = occObserver { NotificationCenter.default.removeObserver(o); occObserver = nil }
+            if let w = window {
+                link = displayLink(target: self, selector: #selector(tick(_:)))
+                link?.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 60, preferred: 60)
+                link?.add(to: .main, forMode: .common)
+                occObserver = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: w, queue: .main) { [weak self, weak w] _ in
+                    guard let self, let w else { return }
+                    let visible = w.occlusionState.contains(.visible)
+                    self.link?.isPaused = !visible
+                    if visible { self.last = 0 }
+                }
+            }
         }
         override func mouseDragged(with e: NSEvent) { stage.anim.heading = wrapAngle(stage.anim.heading + Float(e.deltaX) * 0.014) }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override var mouseDownCanMoveWindow: Bool { false }
         @objc func tick(_ l: CADisplayLink) {
-            let dt = last == 0 ? 1 / 60.0 : min(0.05, l.timestamp - last); last = l.timestamp
-            stage.anim.gait = stage.gait
-            if stage.anim.finished { stage.anim.play(stage.act, restart: true) }
-            stage.anim.step(Float(dt)); cat.render(stage.anim, model.current, bones: stage.bones)
+            autoreleasepool {
+                let dt = last == 0 ? 1 / 60.0 : min(0.05, l.timestamp - last); last = l.timestamp
+                stage.anim.gait = stage.gait
+                if stage.anim.finished { stage.anim.play(stage.act, restart: true) }
+                stage.anim.step(Float(dt)); cat.render(stage.anim, model.current, bones: stage.bones)
+                let slowAct = stage.act == .idle || stage.act == .sit || stage.act == .sleep
+                let want: Float = slowAct ? 24 : 60
+                if l.preferredFrameRateRange.preferred != want {
+                    l.preferredFrameRateRange = CAFrameRateRange(minimum: min(20, want), maximum: want, preferred: want)
+                }
+            }
         }
     }
     func makeNSView(context: Context) -> Host { let h = Host(frame: .zero); h.stage = stage; h.model = model; return h }
@@ -69,13 +89,22 @@ struct Flow: Layout {
 
 enum Thumbs {
     private static var cache: [String: NSImage] = [:]
+    private static var menuCache: [String: NSImage] = [:]
     static func image(_ s: Style) -> NSImage {
         let key = "\(s)"; if let i = cache[key] { return i }
-        if cache.count > 150 { cache.removeAll() }
+        if cache.count > 40 { cache.removeAll() }
         let crop = s.animal == .picture ? CGRect(x: 52, y: 40, width: 136, height: 136) : CGRect(x: 52, y: 38, width: 142, height: 142)
-        let i = Still.image(s, heading: -2.2, scale: 1.4, crop: crop).map { NSImage(cgImage: $0, size: NSSize(width: 72, height: 72)) } ?? NSImage()
+        let i = Still.image(s, heading: -2.2, scale: 1.0, crop: crop).map { NSImage(cgImage: $0, size: NSSize(width: 72, height: 72)) } ?? NSImage()
         cache[key] = i; return i
     }
+    static func menuImage(_ s: Style) -> NSImage {
+        let key = "\(s)"; if let i = menuCache[key] { return i }
+        if menuCache.count > 40 { menuCache.removeAll() }
+        let crop = s.animal == .picture ? CGRect(x: 52, y: 40, width: 136, height: 136) : CGRect(x: 52, y: 38, width: 142, height: 142)
+        let i = Still.image(s, heading: -2.2, scale: 0.38, crop: crop).map { NSImage(cgImage: $0, size: NSSize(width: 26, height: 26)) } ?? NSImage()
+        menuCache[key] = i; return i
+    }
+    static func clearCache() { cache.removeAll() }
 }
 
 struct Studio: View {
@@ -180,7 +209,7 @@ struct StyleEditor: View {
                 color("Inside of ears", \.inner)
                 title("Face")
                 color("Eyes", \.eye); color("Pupils", \.pupil)
-                slider("Eye size", \.eyeSize, 0.6...1.4); slider("Pupil size", \.pupilSize, 0.3...0.95)
+                slider("Eye size", \.eyeSize, 0.6...1.4); slider("Pupil size", \.pupilSize, 0.0...0.95)
                 if s.animal == .cat || s.animal == .bunny || s.animal == .bear { Toggle("Nose", isOn: bind(\.nose)) }
                 title("Shape")
                 slider("Body", \.chub, 0.8...1.35); slider("Head", \.head, 0.8...1.25); slider("Ears", \.ears, 0.5...1.5); slider("Tail", \.tail, 0.4...1.3)
@@ -205,8 +234,13 @@ struct CursorSettings: View {
             HStack { Text("Opacity").frame(width: 60, alignment: .leading); Slider(value: $model.opacity, in: 0.3...1).accessibilityLabel("Opacity") }
             Divider()
             Toggle("Hide the normal arrow", isOn: $model.hidePointer)
-            Toggle("Show a dot where you click", isOn: $model.showDot).disabled(!model.hidePointer)
+            Toggle("Show pointer target", isOn: $model.showDot).disabled(!model.hidePointer)
+            Picker("Pointer style", selection: $model.pointerStyle) { ForEach(PointerStyle.allCases) { Text($0.label).tag($0) } }
+                .disabled(!model.hidePointer || !model.showDot)
+            Toggle("Replace all cursors (links, text, resize)", isOn: $model.replaceAllCursors)
+                .disabled(!model.hidePointer || !model.showDot)
             Toggle("Step aside while I type", isOn: $model.hideTyping)
+            Picker("When dragging", selection: $model.dragMode) { ForEach(DragMode.allCases) { Text($0.label).tag($0) } }
             Toggle("Nap when I'm away", isOn: $model.naps)
             Divider()
             Toggle("Sound effects", isOn: Binding(get: { model.sounds }, set: { model.sounds = $0; model.sound(.meow) }))

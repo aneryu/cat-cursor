@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import Darwin
 import SwiftUI
 
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
@@ -20,6 +21,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         if model.enabled { overlay.start() }
         let login = NSAppleEventManager.shared().currentAppleEvent?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
         if !login, !CommandLine.arguments.contains("--background") { openStudio() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { malloc_zone_pressure_relief(nil, 0) }
         if let i = CommandLine.arguments.firstIndex(of: "--snapstudio"), CommandLine.arguments.count > i + 1 {
             let p = CommandLine.arguments[i + 1]
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { SelfTest.snap(self.window!.windowNumber, p); print("arrow visible:", SystemPointer.visible); NSApp.terminate(nil) }
@@ -33,9 +35,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         iconWork?.cancel()
         let w = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            let s = self.model.current
-            if let i = Still.head(s, px: 66) { let g = NSImage(cgImage: i, size: NSSize(width: 22, height: 22)); g.accessibilityDescription = "Cat Cursor"; self.item.button?.image = g }
-            if let i = Still.appIcon(s, px: 512) { NSApp.applicationIconImage = NSImage(cgImage: i, size: NSSize(width: 256, height: 256)) }
+            autoreleasepool {
+                let s = self.model.current
+                if let i = Still.head(s, px: 44) { let g = NSImage(cgImage: i, size: NSSize(width: 22, height: 22)); g.accessibilityDescription = "Cat Cursor"; self.item.button?.image = g }
+                // Only allocate a Dock icon when the Studio window (and Dock icon) is actually visible
+                if self.window != nil, let i = Still.appIcon(s, px: 256) { NSApp.applicationIconImage = NSImage(cgImage: i, size: NSSize(width: 128, height: 128)) }
+            }
         }
         iconWork = w; DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: w)
     }
@@ -46,8 +51,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         let t = NSMenuItem(title: model.enabled ? "Turn Off" : "Turn On", action: #selector(toggle), keyEquivalent: "c"); t.keyEquivalentModifierMask = [.control, .option, .command]; t.target = self; m.addItem(t)
         m.addItem(.separator())
         let styles = NSMenuItem(title: "Style", action: nil, keyEquivalent: ""), sub = NSMenu()
-        for s in model.all { let i = NSMenuItem(title: s.name, action: #selector(pick(_:)), keyEquivalent: ""); i.target = self; i.representedObject = s.id; i.state = s.id == model.selected ? .on : .off; let g = Thumbs.image(s).copy() as! NSImage; g.size = NSSize(width: 26, height: 26); i.image = g; sub.addItem(i) }
+        for s in model.all { let i = NSMenuItem(title: s.name, action: #selector(pick(_:)), keyEquivalent: ""); i.target = self; i.representedObject = s.id; i.state = s.id == model.selected ? .on : .off; i.image = Thumbs.menuImage(s); sub.addItem(i) }
         styles.submenu = sub; m.addItem(styles)
+        let ptr = NSMenuItem(title: "Pointer", action: nil, keyEquivalent: ""), ptrSub = NSMenu()
+        for ps in PointerStyle.allCases {
+            let i = NSMenuItem(title: ps.label, action: #selector(pickPointer(_:)), keyEquivalent: "")
+            i.target = self; i.representedObject = ps.rawValue; i.state = model.pointerStyle == ps ? .on : .off
+            ptrSub.addItem(i)
+        }
+        ptrSub.addItem(.separator())
+        let rep = NSMenuItem(title: "Replace All Cursors", action: #selector(toggleReplaceAll), keyEquivalent: "")
+        rep.target = self; rep.state = model.replaceAllCursors ? .on : .off; ptrSub.addItem(rep)
+        ptrSub.addItem(.separator())
+        for dm in DragMode.allCases {
+            let i = NSMenuItem(title: "Drag: \(dm.label)", action: #selector(pickDrag(_:)), keyEquivalent: "")
+            i.target = self; i.representedObject = dm.rawValue; i.state = model.dragMode == dm ? .on : .off
+            ptrSub.addItem(i)
+        }
+        ptr.submenu = ptrSub; m.addItem(ptr)
         add(overlay.yarn.present ? "Put the Yarn Away" : "Throw a Ball of Yarn", #selector(yarn))
         m.items.last?.isEnabled = model.enabled
         add("Sound Effects", #selector(toggleSounds), model.sounds)
@@ -58,6 +79,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
     }
     @objc func toggle() { model.enabled.toggle() }
     @objc func toggleSounds() { model.sounds.toggle(); model.sound(.meow) }
+    @objc func toggleReplaceAll() { model.replaceAllCursors.toggle() }
+    @objc func pickPointer(_ i: NSMenuItem) { if let r = i.representedObject as? String, let p = PointerStyle(rawValue: r) { model.pointerStyle = p } }
+    @objc func pickDrag(_ i: NSMenuItem) { if let r = i.representedObject as? String, let d = DragMode(rawValue: r) { model.dragMode = d } }
     @objc func pick(_ i: NSMenuItem) { if let s = i.representedObject as? String { model.selected = s } }
     @objc func yarn() { overlay.yarn.present ? overlay.yarn.remove() : overlay.yarn.toss(from: NSEvent.mouseLocation) }
     @objc func quit() { NSApp.terminate(nil) }
@@ -67,10 +91,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
             let w = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 940, height: 730), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
             w.title = "Cat Cursor"; w.titlebarAppearsTransparent = true; w.titleVisibility = .hidden; w.isReleasedWhenClosed = false; w.delegate = self
             w.backgroundColor = NSColor(hex: "E8E8E8"); w.contentView = NSHostingView(rootView: Studio(model: model)); w.center(); window = w
+            refreshIcons()
         }
         NSApp.setActivationPolicy(.regular); window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
     }
-    func windowWillClose(_ n: Notification) { model.save(); window?.contentView = nil; window = nil; NSApp.setActivationPolicy(.accessory) }
+    func windowWillClose(_ n: Notification) {
+        model.save(); window?.contentView = nil; window = nil
+        Thumbs.clearCache()
+        NSApp.applicationIconImage = nil
+        NSApp.setActivationPolicy(.accessory)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { malloc_zone_pressure_relief(nil, 0) }
+    }
 
     private func buildMainMenu() {     // gives text fields copy/paste and the usual shortcuts
         let main = NSMenu(), a = NSMenuItem(), e = NSMenuItem(), w = NSMenuItem(); main.items = [a, e, w]

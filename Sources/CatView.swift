@@ -8,40 +8,82 @@ private final class FXLayer: CALayer {
 
 /// Draws one live character. Used by the cursor overlay and by the big preview.
 final class CatView: NSView {
+    private let container = CALayer()
     private let metal = CAMetalLayer(), sticker = CALayer(), stickerShadow = CAShapeLayer(), fx = FXLayer()
+    private var rigFrame = RigFrame()
     private var fxShown = false
+    private var isPicMode = false
+    private var currentScale: CGFloat = 1
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
         metal.device = Renderer.shared.device; metal.pixelFormat = .bgra8Unorm; metal.isOpaque = false; metal.framebufferOnly = true
-        metal.maximumDrawableCount = 3; metal.allowsNextDrawableTimeout = true
+        metal.maximumDrawableCount = 2; metal.allowsNextDrawableTimeout = true
         metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         stickerShadow.fillColor = NSColor(white: 0, alpha: 0.13).cgColor
-        for l in [metal, stickerShadow, sticker, fx] as [CALayer] { l.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(), "transform": NSNull(), "hidden": NSNull(), "path": NSNull()]; layer!.addSublayer(l) }
+        let noAnim: [String: CAAction] = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(), "transform": NSNull(), "hidden": NSNull(), "path": NSNull()]
+        container.actions = noAnim
+        container.anchorPoint = CGPoint(x: CGFloat(originU.x / canvasW), y: CGFloat(originU.y / canvasH))
+        layer!.addSublayer(container)
+        for l in [metal, stickerShadow, sticker, fx] as [CALayer] { l.actions = noAnim; container.addSublayer(l) }
+        sticker.isHidden = true; stickerShadow.isHidden = true; fx.isHidden = true
     }
     required init?(coder: NSCoder) { fatalError() }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    private func arrange() {
-        let k = window?.backingScaleFactor ?? 2, size = CGSize(width: bounds.width * k, height: bounds.height * k)
-        guard metal.frame != bounds || metal.drawableSize != size else { return }
-        metal.frame = bounds; metal.contentsScale = k; metal.drawableSize = size
+    /// Scales the whole character around its feet on the GPU without resizing the window or reallocating Metal drawables.
+    func setVisualScale(_ scale: CGFloat) {
+        guard abs(scale - currentScale) > 0.001 else { return }
+        currentScale = scale
+        container.transform = abs(scale - 1) < 0.001 ? CATransform3DIdentity : CATransform3DMakeScale(scale, scale, 1)
+    }
+
+    private func arrange(isPic: Bool) {
+        let k = window?.backingScaleFactor ?? 2
+        let targetDrawable = isPic ? CGSize(width: 1, height: 1) : CGSize(width: round(bounds.width * k), height: round(bounds.height * k))
+        guard metal.frame != bounds || metal.drawableSize != targetDrawable else { return }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        container.bounds = bounds
+        container.position = CGPoint(x: bounds.width * CGFloat(originU.x / canvasW), y: bounds.height * CGFloat(originU.y / canvasH))
+        metal.frame = bounds; metal.contentsScale = k; metal.drawableSize = targetDrawable
         fx.frame = bounds; fx.contentsScale = k
+        CATransaction.commit()
     }
 
     func render(_ a: Animator, _ s: Style, bones: Bool = false) {
         guard bounds.width > 4 else { return }
-        CATransaction.begin(); CATransaction.setDisableActions(true); defer { CATransaction.commit() }
-        arrange()
-        let f = buildRig(a.pose, style: s, heading: a.heading + a.spin, eyes: a.eyes, spinner: a.act == .loading ? frac(a.time * 1.1) : -1, time: a.time)
         let pic = s.animal == .picture
-        metal.isHidden = pic; sticker.isHidden = !pic; stickerShadow.isHidden = !pic
-        if pic { drawSticker(a, s) } else { Renderer.shared.draw(f, in: metal) }
-        let want = Effects.active(a) || (bones && !pic)
-        if want { fx.paint = { Effects.draw($0, a, f, s, bones: bones && !pic) }; fx.setNeedsDisplay(); fx.displayIfNeeded() }
-        else if fxShown { fx.paint = nil; fx.setNeedsDisplay(); fx.displayIfNeeded() }
-        fxShown = want
+        arrange(isPic: pic)
+        let needFX = Effects.active(a) || (bones && !pic)
+        if pic != isPicMode {
+            isPicMode = pic
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            metal.isHidden = pic; sticker.isHidden = !pic; stickerShadow.isHidden = !pic
+            if !pic { sticker.contents = nil }
+            CATransaction.commit()
+        }
+        buildRig(a.pose, style: s, heading: a.heading + a.spin, eyes: a.eyes, spinner: a.act == .loading ? frac(a.time * 1.1) : -1, time: a.time, needBones: bones && !pic, into: &rigFrame)
+        if pic {
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            drawSticker(a, s)
+            CATransaction.commit()
+        } else {
+            Renderer.shared.draw(rigFrame, in: metal)
+        }
+        if needFX {
+            if !fxShown { fx.isHidden = false }
+            let frameCopy = rigFrame
+            fx.paint = { Effects.draw($0, a, frameCopy, s, bones: bones && !pic) }
+            fx.setNeedsDisplay()
+            fx.displayIfNeeded()
+        } else if fxShown {
+            // Release the Retina FXLayer backing bitmap immediately when no effects are active
+            fx.paint = nil
+            fx.contents = nil
+            fx.isHidden = true
+        }
+        fxShown = needFX
     }
 
     private func drawSticker(_ a: Animator, _ s: Style) {

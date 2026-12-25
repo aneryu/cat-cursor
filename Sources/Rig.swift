@@ -6,12 +6,17 @@ let canvasW: Float = 240, canvasH: Float = 220
 let originU = V2(120, 58)
 private let camS: Float = 0.42, camC: Float = 0.9075     // camera looks down about 25 degrees
 
-struct Prim {               // one rounded bone, already projected to the screen
+struct Prim {               // one rounded bone with precomputed 2D cone & AABB constants (160 bytes)
     var a: SIMD4<Float>     // x, y, depth, radius
     var b: SIMD4<Float>
-    var sh: SIMD4<Float>    // shadow end points on the ground
     var up: SIMD4<Float>    // "back of the cat" direction in view space, w = blend softness
     var info: SIMD4<Float>  // part, t0, t1, which ear (1 or -1)
+    var bCone: SIMD4<Float> // body cone unit dir (dx, dy), sin, cos
+    var bBox: SIMD4<Float>  // body AABB (minX, minY, maxX, maxY)
+    var sh: SIMD4<Float>    // shadow end points in squashed ground space (sax, say*2.1, sbx, sby*2.1)
+    var sCone: SIMD4<Float> // shadow cone unit dir (sdx, sdy), sin, cos
+    var sBox: SIMD4<Float>  // shadow AABB in canvas units (minX, minY, maxX, maxY)
+    var lens: SIMD4<Float>  // bodyLen (<0 if degen), bodyCL, shLen (<0 if degen), shCL
 }
 struct Uniforms {
     var view = SIMD4<Float>()       // px per unit, height px, prim count, time
@@ -20,7 +25,8 @@ struct Uniforms {
     var line = SIMD4<Float>(), inner = SIMD4<Float>(), acc = SIMD4<Float>()
     var p1 = SIMD4<Float>()         // pattern, outline width, eye mode, eye open
     var p2 = SIMD4<Float>()         // mouth, spinner (-1 = none), nose, eye size
-    var p3 = SIMD4<Float>()         // shadow alpha, pupil size, animal, unused
+    var p3 = SIMD4<Float>()         // shadow alpha, pupil size, animal, texWidth px
+    var bbox = SIMD4<Float>(0, 0, canvasW, canvasH) // tight 2D bounding box in canvas units
 }
 enum Part: Float { case body = 0, neck, head, foreleg, forelow, hindleg, hindlow, paw, ear, tail, acc, white, muzzle }
 
@@ -33,8 +39,17 @@ struct RigFrame {
 
 func projectGround(_ x: Float, _ y: Float) -> V2 { V2(x, y * camS) }
 
-func buildRig(_ pose: Pose, style s: Style, heading: Float, eyes: EyeMode, spinner: Float, time: Float, shadow: Float = 1) -> RigFrame {
+func buildRig(_ pose: Pose, style s: Style, heading: Float, eyes: EyeMode, spinner: Float, time: Float, shadow: Float = 1, needBones: Bool = false) -> RigFrame {
     var out = RigFrame()
+    buildRig(pose, style: s, heading: heading, eyes: eyes, spinner: spinner, time: time, shadow: shadow, needBones: needBones, into: &out)
+    return out
+}
+
+func buildRig(_ pose: Pose, style s: Style, heading: Float, eyes: EyeMode, spinner: Float, time: Float, shadow: Float = 1, needBones: Bool = false, into out: inout RigFrame) {
+    out.prims.removeAll(keepingCapacity: true)
+    if out.prims.capacity < 48 { out.prims.reserveCapacity(48) }
+    out.bones.removeAll(keepingCapacity: needBones)
+    var minX: Float = 1e4, minY: Float = 1e4, maxX: Float = -1e4, maxY: Float = -1e4
     let ch = cos(heading), sh = sin(heading)
     let cx = cos(pose.rollX), sx = sin(pose.rollX), cy = cos(pose.rollY), sy = sin(pose.rollY)
     let pivot: Float = 23
@@ -58,9 +73,55 @@ func buildRig(_ pose: Pose, style s: Style, heading: Float, eyes: EyeMode, spinn
     func ground(_ w: V3) -> V2 { V2(w.x + w.z * 0.24 + originU.x, (w.y - w.z * 0.02) * camS + originU.y - 1) }
     func flat(_ p: V3) -> V2 { let q = proj(world(p)); return V2(q.x, q.y) }
 
+    let ow = 3.4 * s.outlineWidth
+    @inline(__always)
+    func precomputeCone(_ ax: Float, _ ay: Float, _ bx: Float, _ by: Float, _ ra: Float, _ rb: Float) -> (SIMD4<Float>, Float, Float) {
+        let bax = bx - ax, bay = by - ay
+        let l2 = bax * bax + bay * bay
+        let dr = ra - rb
+        if l2 <= dr * dr + 1e-4 {
+            return (SIMD4<Float>(0, 0, 0, 1), -1, 0)
+        }
+        let l = sqrt(l2)
+        let invL = 1.0 / l
+        let sc = dr * invL
+        let cc = sqrt(max(0, 1.0 - sc * sc))
+        return (SIMD4<Float>(bax * invL, bay * invL, sc, cc), l, cc * l)
+    }
+
     func add(_ a: V3, _ ra: Float, _ b: V3, _ rb: Float, _ part: Part, k: Float, up: V3 = V3(0, 0, 1), t0: Float = 0, t1: Float = 1, side: Float = 0) {
         let wa = world(a), wb = world(b), pa = proj(wa), pb = proj(wb), ga = ground(wa), gb = ground(wb), u = viewDir(up)
-        out.prims.append(Prim(a: SIMD4(pa, ra), b: SIMD4(pb, rb), sh: SIMD4(ga.x, ga.y, gb.x, gb.y), up: SIMD4(u, k), info: SIMD4(part.rawValue, t0, t1, side)))
+        let (bCone, bLen, bCL) = precomputeCone(pa.x, pa.y, pb.x, pb.y, ra, rb)
+        let r = max(ra, rb)
+        let bPad = r + max(k, ow + 6.0)
+        let bMinX = min(pa.x, pb.x) - bPad, bMinY = min(pa.y, pb.y) - bPad
+        let bMaxX = max(pa.x, pb.x) + bPad, bMaxY = max(pa.y, pb.y) + bPad
+
+        // Shadow lies on the ground, pre-squashed by gy = (1, 2.1) so GPU coneFast needs zero sqrt/div
+        let gy: Float = 2.1
+        let saY = ga.y * gy, sbY = gb.y * gy
+        let (sCone, sLen, sCL) = precomputeCone(ga.x, saY, gb.x, sbY, ra * 0.85, rb * 0.85)
+        let sPadX = r * 0.85 + 15.0
+        let sPadY = sPadX / gy
+        let sMinX = min(ga.x, gb.x) - sPadX, sMinY = min(ga.y, gb.y) - sPadY
+        let sMaxX = max(ga.x, gb.x) + sPadX, sMaxY = max(ga.y, gb.y) + sPadY
+
+        out.prims.append(Prim(
+            a: SIMD4(pa, ra),
+            b: SIMD4(pb, rb),
+            up: SIMD4(u, k),
+            info: SIMD4(part.rawValue, t0, t1, side),
+            bCone: bCone,
+            bBox: SIMD4(bMinX, bMinY, bMaxX, bMaxY),
+            sh: SIMD4(ga.x, saY, gb.x, sbY),
+            sCone: sCone,
+            sBox: SIMD4(sMinX, sMinY, sMaxX, sMaxY),
+            lens: SIMD4(bLen, bCL, sLen, sCL)
+        ))
+        minX = min(minX, bMinX, sMinX)
+        maxX = max(maxX, bMaxX, sMaxX)
+        minY = min(minY, bMinY, sMinY)
+        maxY = max(maxY, bMaxY, sMaxY)
     }
 
     // Torso
@@ -77,8 +138,12 @@ func buildRig(_ pose: Pose, style s: Style, heading: Float, eyes: EyeMode, spinn
     func H(_ f: Float, _ l: Float, _ u: Float) -> V3 { pose.head + (F * f + L * l + U * u) * hs }
     let neckEnd = simd_mix(pose.chest, pose.head, V3(repeating: 0.6))
     add(pose.chest, cr * 0.92, neckEnd, 13 * hs, .neck, k: 9, up: dorsal)
-    let R = 19 * hs
-    add(H(-1.5, 0, 2), 18 * hs, H(3, 0, -3), 16 * hs, .head, k: 8, up: U)
+    let R = 19.5 * hs
+    add(H(-1.2, 0, 2.0), 18.2 * hs, H(3.0, 0, -2.8), 16.4 * hs, .head, k: 8, up: U)
+    // Soft mochi cheeks so the cat head silhouette reads wider and plumper like catcursor.space
+    if s.animal == .cat {
+        add(H(1.0, 5.8, -2.4), 14.0 * hs, H(1.0, -5.8, -2.4), 14.0 * hs, .head, k: 7, up: U)
+    }
     if s.animal == .fox || s.animal == .dog { add(H(8, 0, -6), 10 * hs, H(s.animal == .fox ? 23 : 19, 0, -7), (s.animal == .fox ? 3.2 : 7) * hs, .muzzle, k: 5, up: U) }
     if s.animal == .bear { add(H(8, 0, -6), 9 * hs, H(15, 0, -6), 7 * hs, .muzzle, k: 3, up: U) }
 
@@ -97,11 +162,11 @@ func buildRig(_ pose: Pose, style s: Style, heading: Float, eyes: EyeMode, spinn
             add(H(-2, side * 13, 12), 6, H(-3 - 6 * back, side * 20, 6), 7.5 * e, .ear, k: 3, up: F, t1: 0.5, side: side)
             add(H(-3 - 6 * back, side * 20, 6), 7.5 * e, H(-2 - 12 * back, side * 21, 6 - 15 * e), 6 * e, .ear, k: 2, up: F, t0: 0.5, side: side)
         default:
-            // Two bones, wide in the middle, for a leaf shape instead of a spike.
-            let tall = (24 - 6 * back) * e * (1 - pose.tuck * 0.55)
-            let mid = H(-2.5 - 4 * back, side * (11 + 2 * back), 9 + tall * 0.5), tip = H(-4 - 11 * back, side * (13 + 6 * back), 9 + tall)
-            add(H(-2, side * 9, 7), 10.5, mid, 6.9, .ear, k: 6, up: F, t0: 0, t1: 0.5, side: side)
-            add(mid, 6.9, tip, 1.5 + pose.tuck * 3, .ear, k: 5, up: F, t0: 0.5, t1: 1, side: side)
+            // Two bones, wide in the middle and gently rounded at the tip for cute kitten ears.
+            let tall = (21 - 5.5 * back) * e * (1 - pose.tuck * 0.55)
+            let mid = H(-2.2 - 4 * back, side * (11.2 + 2 * back), 8.5 + tall * 0.5), tip = H(-3.5 - 10 * back, side * (13.4 + 5 * back), 8.5 + tall)
+            add(H(-1.8, side * 9.4, 7), 10.8, mid, 7.1, .ear, k: 6, up: F, t0: 0, t1: 0.5, side: side)
+            add(mid, 7.1, tip, 2.3 + pose.tuck * 2.8, .ear, k: 5, up: F, t0: 0.5, t1: 1, side: side)
         }
     }
 
@@ -113,14 +178,14 @@ func buildRig(_ pose: Pose, style s: Style, heading: Float, eyes: EyeMode, spinn
         add(root, front ? 8 : 9.4, knee, 6.7, front ? .foreleg : .hindleg, k: 6, t1: 0.5)
         add(knee, 6.7, paw, 6, front ? .forelow : .hindlow, k: 4, t0: 0.5)
         add(paw, 6.2, foot, 6, .paw, k: 2)
-        out.bones.append([flat(root), flat(knee), flat(paw), flat(foot)])
+        if needBones { out.bones.append([flat(root), flat(knee), flat(paw), flat(foot)]) }
     }
     leg(pose.chest + V3(0, 6, -3), pose.fl, front: true); leg(pose.chest + V3(0, -6, -3), pose.fr, front: true)
     leg(pose.hip + V3(-1, 7, -3), pose.hl, front: false); leg(pose.hip + V3(-1, -7, -3), pose.hr, front: false)
 
     // Tail
     var tp = pose.hip + pose.tailBase, el = pose.tailUp, sd = pose.tailSide
-    var tailBones = [flat(pose.hip), flat(tp)]
+    var tailBones: [V2] = needBones ? [flat(pose.hip), flat(tp)] : []
     let short = s.animal == .bunny || s.animal == .bear
     if short {
         let n = pose.hip + V3(-hr * 0.95, 0, 4)
@@ -137,7 +202,7 @@ func buildRig(_ pose: Pose, style s: Style, heading: Float, eyes: EyeMode, spinn
                 return thin + (s.fluff - 1) * 4.2 * sin(.pi * min(1, 0.12 + t * 0.86)) + (t == 0 ? 0.8 : 0)
             }
             add(tp, rad(t0), q, rad(t1), .tail, k: i == 0 ? 7 : 1.5, up: V3(-1, 0, 0), t0: t0, t1: t1)
-            tp = q; tailBones.append(flat(q))
+            tp = q; if needBones { tailBones.append(flat(q)) }
             // Curls more towards the tip, with a slow wave running down it.
             let u = Float(i) / Float(n - 1), share = 7 / Float(n) * (0.55 + 0.9 * u)
             el += pose.tailCurl * 1.16 * share; sd += (pose.tailSideCurl + pose.tailWave * sin(time * 3.2 - u * 3.4)) * share
@@ -172,34 +237,50 @@ func buildRig(_ pose: Pose, style s: Style, heading: Float, eyes: EyeMode, spinn
 
     // Face frame, colours and switches for the shader
     let hc = proj(world(H(1.2, 0, 0)))
-    let furC = NSColorCache.rgba(s.fur), lum = simd_dot(V3(furC.x, furC.y, furC.z), V3(0.3, 0.59, 0.11))
+    let pal = PaletteCache.resolve(s)
     out.u.headC = SIMD4(hc, R)
     out.u.headF = SIMD4(viewDir(F), 0); out.u.headL = SIMD4(viewDir(L), 0); out.u.headU = SIMD4(viewDir(U), 0)
-    out.u.fur = furC; out.u.fur2 = NSColorCache.rgba(s.fur2); out.u.eye = NSColorCache.rgba(s.eye); out.u.pupil = NSColorCache.rgba(s.pupil)
-    out.u.outline = NSColorCache.rgba(s.outline); out.u.inner = NSColorCache.rgba(s.inner); out.u.acc = NSColorCache.rgba(s.accessoryColor)
-    let l3 = V3(furC.x, furC.y, furC.z)
-    out.u.line = SIMD4(lum < 0.25 ? l3 + (V3(repeating: 1) - l3) * 0.26 : l3 * 0.72, 1)
-    out.u.p1 = SIMD4(Float(s.pattern.rawValue), 3.4 * s.outlineWidth, eyes.rawValue, pose.eyeOpen)
+    out.u.fur = pal.fur; out.u.fur2 = pal.fur2; out.u.eye = pal.eye; out.u.pupil = pal.pupil
+    out.u.outline = pal.outline; out.u.inner = pal.inner; out.u.acc = pal.acc; out.u.line = pal.line
+    out.u.p1 = SIMD4(Float(s.pattern.rawValue), ow, eyes.rawValue, pose.eyeOpen)
     out.u.p2 = SIMD4(pose.mouth, spinner, s.nose ? 1 : 0, s.eyeSize)
-    out.u.p3 = SIMD4(0.17 * shadow, s.pupilSize, Float(Animal.allCases.firstIndex(of: s.animal)!), 0)
+    out.u.p3 = SIMD4(0.17 * shadow, s.pupilSize, s.animal.index, 0)
+    out.u.bbox = SIMD4(minX - 2.0, minY - 2.0, maxX + 2.0, maxY + 2.0)
     out.u.view.z = Float(out.prims.count); out.u.view.w = time
     out.head = V2(hc.x, hc.y)
     let e1 = flat(H(-4, 13, 38)), e2 = flat(H(-4, -13, 38))
     out.earTop = V2(hc.x, max(e1.y, e2.y))
     let lead = clamp01((pose.fr.x - pose.fl.x) / 12 + 0.5)
     out.paw = flat(simd_mix(pose.fl, pose.fr, V3(repeating: lead)) + V3(5, 0, -4))
-    out.bones.append(tailBones)
-    out.bones.append([flat(pose.hip), flat(simd_mix(pose.hip, pose.chest, V3(repeating: 0.5))), flat(pose.chest), flat(neckEnd), flat(pose.head)])
-    out.bones.append([flat(pose.head), flat(H(-2, 9, 14)), flat(H(-4, 13, 36))]); out.bones.append([flat(pose.head), flat(H(-2, -9, 14)), flat(H(-4, -13, 36))])
-    return out
+    if needBones {
+        out.bones.append(tailBones)
+        out.bones.append([flat(pose.hip), flat(simd_mix(pose.hip, pose.chest, V3(repeating: 0.5))), flat(pose.chest), flat(neckEnd), flat(pose.head)])
+        out.bones.append([flat(pose.head), flat(H(-2, 9, 14)), flat(H(-4, 13, 36))]); out.bones.append([flat(pose.head), flat(H(-2, -9, 14)), flat(H(-4, -13, 36))])
+    }
 }
 
 import AppKit
-enum NSColorCache {
-    private static var map: [String: SIMD4<Float>] = [:]
-    static func rgba(_ h: String) -> SIMD4<Float> {
-        if let c = map[h] { return c }
-        if map.count > 400 { map.removeAll() }
-        let c = NSColor(hex: h).rgba; map[h] = c; return c
+private struct ResolvedPalette {
+    var fur, fur2, eye, pupil, outline, inner, acc, line: SIMD4<Float>
+}
+private enum PaletteCache {
+    private static var lastKey: (String, String, String, String, String, String, String)?
+    private static var lastVal: ResolvedPalette?
+    static func resolve(_ s: Style) -> ResolvedPalette {
+        if let k = lastKey, let v = lastVal,
+           k.0 == s.fur && k.1 == s.fur2 && k.2 == s.eye && k.3 == s.pupil && k.4 == s.outline && k.5 == s.inner && k.6 == s.accessoryColor {
+            return v
+        }
+        let fur = NSColor(hex: s.fur).rgba
+        let lum = simd_dot(V3(fur.x, fur.y, fur.z), V3(0.3, 0.59, 0.11))
+        let l3 = V3(fur.x, fur.y, fur.z)
+        let line = SIMD4<Float>(lum < 0.25 ? l3 + (V3(repeating: 1) - l3) * 0.26 : l3 * 0.72, 1)
+        let v = ResolvedPalette(
+            fur: fur, fur2: NSColor(hex: s.fur2).rgba, eye: NSColor(hex: s.eye).rgba, pupil: NSColor(hex: s.pupil).rgba,
+            outline: NSColor(hex: s.outline).rgba, inner: NSColor(hex: s.inner).rgba, acc: NSColor(hex: s.accessoryColor).rgba, line: line
+        )
+        lastKey = (s.fur, s.fur2, s.eye, s.pupil, s.outline, s.inner, s.accessoryColor)
+        lastVal = v
+        return v
     }
 }
